@@ -1,0 +1,14 @@
+{
+  "name": "workbuddy-desktop",
+  "displayName": "WorkBuddy Desktop MCP Bridge",
+  "version": "0.1.0",
+  "license": "LicenseRef-MITNC-1.1",
+  "description": "Zero-focus-stealing, multi-conversation loopback CDP + window.wb SDK MCP bridge to Tencent WorkBuddy Desktop.",
+  "logo": "assets/logo.svg",
+  "author": "JuniorHighSchoolStudent",
+  "suggestedPrompts": [
+    "Run workbuddy_health to check WorkBuddy Desktop CDP and window.wb SDK readiness",
+    "List available WorkBuddy models with workbuddy_models",
+    "Delegate a read-only analysis or office task via workbuddy_ask / workbuddy_run"
+  ]
+}
