@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -24,6 +25,11 @@ _QUOTA_MARKERS = (
     "购买积分",
     "升级套餐",
     "insufficient credits",
+    "quota exceeded",
+    "quota exhausted",
+    "rate limit exceeded",
+)
+_QUOTA_ERROR_EXTRA_MARKERS = (
     "quota",
     "429",
 )
@@ -60,37 +66,146 @@ class TurnOutput:
     raw_meta: Dict[str, Any] = field(default_factory=dict)
 
 
-def _looks_like_quota_error(text: str) -> bool:
-    low = (text or "").lower()
-    return any(marker.lower() in low for marker in _QUOTA_MARKERS)
+_ANSWER_BLOCK_TYPES = frozenset({"", "text", "output_text", "markdown"})
+_REASONING_BLOCK_TYPES = frozenset(
+    {
+        "reasoning",
+        "thinking",
+        "thought",
+        "think",
+        "reasoning_text",
+        "reasoning_content",
+        "thought_process",
+        "analysis",
+    }
+)
+_INLINE_THOUGHT_RE = re.compile(
+    r"<(?P<tag>think|thought|reasoning)\b[^>]*>(?P<body>[\s\S]*?)</(?P=tag)>",
+    re.IGNORECASE,
+)
+_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _looks_like_quota_error(text: str, *, strict_error_field: bool = False) -> bool:
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if strict_error_field:
+        return any(m.lower() in low for m in (*_QUOTA_MARKERS, *_QUOTA_ERROR_EXTRA_MARKERS))
+    # Guard against false positives when a normal long assistant answer mentions "quota" or "429".
+    if len(clean) > 400:
+        return False
+    return any(m.lower() in low for m in _QUOTA_MARKERS)
+
+
+def _strip_inline_thought_tags(text: str) -> tuple[str, List[str]]:
+    """Strip inline ``<think>`` / ``<thought>`` / ``<reasoning>`` blocks outside fenced code blocks."""
+    if not text or "<" not in text:
+        return text.strip(), []
+
+    reasoning: List[str] = []
+    segments: List[tuple[bool, str]] = []
+    buf: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines(keepends=True):
+        m = _FENCE_LINE_RE.match(line)
+        if m:
+            marker = m.group(1)
+            if not in_fence:
+                if buf:
+                    segments.append((False, "".join(buf)))
+                    buf = []
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                buf.append(line)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len and line[m.end() :].strip() == "":
+                buf.append(line)
+                segments.append((True, "".join(buf)))
+                buf = []
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                continue
+        buf.append(line)
+    if buf:
+        segments.append((in_fence, "".join(buf)))
+
+    out_parts: List[str] = []
+    for is_code, seg in segments:
+        if is_code:
+            out_parts.append(seg)
+            continue
+
+        def _collect(match: re.Match[str]) -> str:
+            body = match.group("body").strip()
+            if body:
+                reasoning.append(body)
+            return ""
+
+        out_parts.append(_INLINE_THOUGHT_RE.sub(_collect, seg))
+
+    cleaned = "".join(out_parts)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, reasoning
+
+
+def _is_reasoning_block(item: Dict[str, Any]) -> bool:
+    if (
+        item.get("isThought")
+        or item.get("is_thought")
+        or item.get("isThinking")
+        or item.get("is_thinking")
+        or item.get("thought") is True
+    ):
+        return True
+    item_type = str(item.get("type") or "").strip().lower()
+    if item_type in _REASONING_BLOCK_TYPES:
+        return True
+    for meta_key in ("channel", "category", "role"):
+        meta_val = str(item.get(meta_key) or "").strip().lower()
+        if meta_val in _REASONING_BLOCK_TYPES:
+            return True
+    return False
 
 
 def _extract_text_from_content(content: Any) -> tuple[str, str]:
-    """Return ``(answer_text, reasoning_text)`` separated from WorkBuddy TurnResult content blocks."""
+    """Return ``(answer_text, reasoning_text)`` keeping strictly answer blocks in ``answer_text``."""
     if isinstance(content, str):
-        return content.strip(), ""
+        clean, inline_thoughts = _strip_inline_thought_tags(content)
+        return clean, "\n\n".join(inline_thoughts).strip()
     if not isinstance(content, list):
         return "", ""
     answer_parts: List[str] = []
     reasoning_parts: List[str] = []
-    fallback_parts: List[str] = []
     for item in content:
         if isinstance(item, str):
-            if item.strip():
-                answer_parts.append(item)
+            clean, inline_thoughts = _strip_inline_thought_tags(item)
+            if clean:
+                answer_parts.append(clean)
+            reasoning_parts.extend(inline_thoughts)
         elif isinstance(item, dict):
-            item_type = str(item.get("type") or "").lower()
-            txt = item.get("text") or item.get("content")
+            if _is_reasoning_block(item):
+                rtxt = item.get("text") or item.get("content") or item.get("reasoning")
+                if isinstance(rtxt, str) and rtxt.strip():
+                    reasoning_parts.append(rtxt.strip())
+                continue
+            item_type = str(item.get("type") or "").strip().lower()
+            if item_type not in _ANSWER_BLOCK_TYPES:
+                # Ignore tool/status/step/artifact/non-answer blocks so they never leak into answer text.
+                continue
+            txt = item.get("text") if isinstance(item.get("text"), str) else item.get("content")
             if not isinstance(txt, str) or not txt.strip():
                 continue
-            if item_type in ("reasoning", "thinking", "thought", "reasoning_text"):
-                reasoning_parts.append(txt)
-            elif item_type in ("text", "output_text", "markdown", ""):
-                answer_parts.append(txt)
-            else:
-                fallback_parts.append(txt)
-    if not answer_parts and fallback_parts:
-        answer_parts = fallback_parts
+            clean, inline_thoughts = _strip_inline_thought_tags(txt)
+            if clean:
+                answer_parts.append(clean)
+            reasoning_parts.extend(inline_thoughts)
     return "\n\n".join(answer_parts).strip(), "\n\n".join(reasoning_parts).strip()
 
 
@@ -278,22 +393,12 @@ class WorkBuddySdkDriver:
         except Exception:
             return False
 
-    def delete_conversation(self, conversation_id: str) -> bool:
+    def delete_conversation(self, conversation_id: str, *, skip_if_active: bool = True) -> bool:
         if not conversation_id:
             return False
         try:
             with self._open_session(ensure_ready=False, connect_timeout_sec=3.0) as session:
-                arg = json.dumps(conversation_id)
-                return bool(
-                    session.evaluate(
-                        f"""(async () => {{
-                            await window.wb.conversations.delete({arg});
-                            return true;
-                        }})()""",
-                        await_promise=True,
-                        timeout_sec=8.0,
-                    )
-                )
+                return self._safe_delete_in_session(session, conversation_id, skip_if_active=skip_if_active)
         except Exception:
             return False
 
@@ -438,27 +543,44 @@ class WorkBuddySdkDriver:
                             [{{ type: 'text', text: args.prompt }}],
                             {{ clientRequestId: args.clientRequestId }}
                         );
-                        const hasAnswerContent = (blocks) => {{
+                        const ANSWER_TYPES = new Set(['', 'text', 'output_text', 'markdown']);
+                        const REASONING_TYPES = new Set([
+                            'reasoning', 'thinking', 'thought', 'think',
+                            'reasoning_text', 'reasoning_content', 'thought_process', 'analysis',
+                        ]);
+                        const isAnswerBlock = (b) => {{
+                            if (typeof b === 'string') return b.trim().length > 0;
+                            if (!b || typeof b !== 'object') return false;
+                            if (b.isThought || b.is_thought || b.isThinking || b.is_thinking || b.thought === true) return false;
+                            const t = String(b.type || '').trim().toLowerCase();
+                            const ch = String(b.channel || b.category || b.role || '').trim().toLowerCase();
+                            if (REASONING_TYPES.has(t) || REASONING_TYPES.has(ch)) return false;
+                            if (!ANSWER_TYPES.has(t)) return false;
+                            const txt = typeof b.text === 'string' ? b.text : (typeof b.content === 'string' ? b.content : '');
+                            return txt.trim().length > 0;
+                        }};
+                        const hasAnswerContent = (blocks) => Array.isArray(blocks) && blocks.some(isAnswerBlock);
+                        const endsWithPendingBlock = (blocks) => {{
                             if (!Array.isArray(blocks) || blocks.length === 0) return false;
-                            return blocks.some(b => {{
-                                if (typeof b === 'string') return b.trim().length > 0;
-                                if (!b || typeof b !== 'object') return false;
-                                const t = String(b.type || '').toLowerCase();
-                                if (t === 'reasoning' || t === 'thinking' || t === 'thought' || t === 'reasoning_text') return false;
-                                const txt = b.text || b.content || '';
-                                return typeof txt === 'string' && txt.trim().length > 0;
-                            }});
+                            const last = blocks[blocks.length - 1];
+                            if (!last || typeof last !== 'object') return false;
+                            const t = String(last.type || '').trim().toLowerCase();
+                            return REASONING_TYPES.has(t) || t === 'tool' || t === 'tool_call' || t === 'tool_use' || t === 'tool_result';
                         }};
                         const reqId = turn?.requestId || null;
                         let rq = reqId && typeof conv.getRequest === 'function' ? conv.getRequest(reqId) : null;
                         let resolvedContent = Array.isArray(turn?.content) ? turn.content : [];
+                        if (Array.isArray(rq?.assistantMessage?.content) && rq.assistantMessage.content.length >= resolvedContent.length) {{
+                            resolvedContent = rq.assistantMessage.content;
+                        }}
                         let resolvedResponseModel = turn?.responseModel || rq?.responseModel || null;
                         let resolvedArtifacts = Array.isArray(turn?.artifacts) ? turn.artifacts : [];
 
                         // WorkBuddy's runPrompt() can settle as soon as state==='completed' before
                         // assistantMessage.content finishes hydrating in renderer state on background
                         // conversations. Hydrate via conv.requests({{resultScope:'page'}}) & loadHistoryUntil(reqId).
-                        if (!hasAnswerContent(resolvedContent) && reqId && String(turn?.state || '').toLowerCase() === 'completed') {{
+                        if ((!hasAnswerContent(resolvedContent) || endsWithPendingBlock(resolvedContent)) && reqId && String(turn?.state || '').toLowerCase() === 'completed') {{
+                            let trailingWait = 0;
                             for (let attempt = 0; attempt < 16; attempt++) {{
                                 if (typeof conv.requests === 'function') {{
                                     try {{
@@ -476,13 +598,17 @@ class WorkBuddySdkDriver:
                                     }}
                                 }}
                                 const candidate = rq?.assistantMessage?.content;
-                                if (Array.isArray(candidate) && candidate.length > 0) {{
+                                if (Array.isArray(candidate) && candidate.length >= resolvedContent.length) {{
                                     resolvedContent = candidate;
                                 }}
                                 if (!resolvedResponseModel && rq?.responseModel) {{
                                     resolvedResponseModel = rq.responseModel;
                                 }}
-                                if (hasAnswerContent(resolvedContent)) break;
+                                if (hasAnswerContent(resolvedContent)) {{
+                                    if (!endsWithPendingBlock(resolvedContent)) break;
+                                    trailingWait += 1;
+                                    if (trailingWait >= 3) break;
+                                }}
                                 await new Promise(r => setTimeout(r, 350));
                             }}
                         }}
@@ -551,7 +677,12 @@ class WorkBuddySdkDriver:
             if reasoning_text:
                 req_meta = {**req_meta, "reasoning": reasoning_text}
 
-            if quota_err or _looks_like_quota_error(text) or _looks_like_quota_error(str(req_meta.get("error") or "")):
+            req_err_str = str(req_meta.get("error") or "")
+            is_quota_text = _looks_like_quota_error(
+                text,
+                strict_error_field=(state.lower() not in ("completed", "done", "succeeded", "success")),
+            )
+            if quota_err or is_quota_text or _looks_like_quota_error(req_err_str, strict_error_field=True):
                 raise QuotaExhaustedError(
                     text or str(quota_err or req_meta.get("error") or "WorkBuddy account credits exhausted"),
                     details={
@@ -609,12 +740,34 @@ class WorkBuddySdkDriver:
             )
 
     @staticmethod
-    def _safe_delete_in_session(session: LoopbackCdpSession, conversation_id: str) -> bool:
+    def _safe_delete_in_session(
+        session: LoopbackCdpSession,
+        conversation_id: str,
+        *,
+        skip_if_active: bool = True,
+    ) -> bool:
         try:
             arg = json.dumps(conversation_id)
+            skip_js = "true" if skip_if_active else "false"
             return bool(
                 session.evaluate(
-                    f"(async () => {{ await window.wb.conversations.delete({arg}); return true; }})()",
+                    f"""(async () => {{
+                        const cid = {arg};
+                        const convs = window.wb && window.wb.conversations;
+                        if (!convs || typeof convs.delete !== 'function') return false;
+                        if ({skip_js}) {{
+                            const activeId =
+                                convs.currentId ||
+                                convs.current?.info?.id ||
+                                convs.current?.id ||
+                                null;
+                            if (activeId && activeId === cid) {{
+                                return false;
+                            }}
+                        }}
+                        await convs.delete(cid);
+                        return true;
+                    }})()""",
                     await_promise=True,
                     timeout_sec=8.0,
                 )

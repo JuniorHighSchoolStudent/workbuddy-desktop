@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
+import math
 import sys
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, TextIO
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, BinaryIO, Dict, Iterable, Mapping, Optional, Sequence, TextIO, Union
 
 from . import __version__
 from .errors import InputInvalidError, WorkBuddyError
@@ -284,6 +288,8 @@ def _validate_arguments(tool_name: str, args: Any) -> Dict[str, Any]:
         elif t == "number":
             if not isinstance(v, (int, float)) or isinstance(v, bool):
                 raise InputInvalidError(f"Argument {k!r} must be a number")
+            if not math.isfinite(float(v)):
+                raise InputInvalidError(f"Argument {k!r} must be a finite number")
             if "minimum" in spec and v < spec["minimum"]:
                 raise InputInvalidError(f"Argument {k!r} must be >= {spec['minimum']}")
             if "maximum" in spec and v > spec["maximum"]:
@@ -356,9 +362,41 @@ class WorkBuddyMcpServer:
         raise InputInvalidError(f"Unknown tool: {name}")
 
     def handle_request(self, message: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        jsonrpc = message.get("jsonrpc")
         method = message.get("method")
+        has_id = "id" in message
         req_id = message.get("id")
-        is_notification = "id" not in message
+        is_notification = not has_id
+
+        if jsonrpc is not None and jsonrpc != "2.0":
+            return None if is_notification else {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: unsupported jsonrpc version"},
+            }
+
+        if has_id and (isinstance(req_id, bool) or not isinstance(req_id, (str, int, type(None)))):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: invalid id type"},
+            }
+
+        if not isinstance(method, str) or not method:
+            return None if is_notification else {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: missing method"},
+            }
+
+        raw_params = message.get("params")
+        if raw_params is not None and not isinstance(raw_params, Mapping):
+            return None if is_notification else {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+            }
+        params: Mapping[str, Any] = raw_params or {}
 
         if method in ("notifications/initialized", "notifications/cancelled"):
             return None
@@ -367,7 +405,8 @@ class WorkBuddyMcpServer:
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "initialize":
-            params = message.get("params") or {}
+            if is_notification:
+                return None
             requested = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
             negotiated = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
             return {
@@ -381,6 +420,8 @@ class WorkBuddyMcpServer:
             }
 
         if method == "tools/list":
+            if is_notification:
+                return None
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -388,45 +429,65 @@ class WorkBuddyMcpServer:
             }
 
         if method == "tools/call":
-            params = message.get("params") or {}
             name = params.get("name")
             arguments = params.get("arguments")
             if not isinstance(name, str) or name not in _TOOL_SCHEMAS:
-                return {
+                return None if is_notification else {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {"code": -32602, "message": f"Unknown tool: {name!r}"},
                 }
             try:
                 payload = self.dispatch_tool(name, arguments)
+                if is_notification:
+                    return None
                 is_error = bool(payload.get("status") == "failed")
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
+                            }
+                        ],
                         "structuredContent": payload,
                         "isError": is_error,
                     },
                 }
             except WorkBuddyError as exc:
+                if is_notification:
+                    return None
                 err_payload = exc.to_dict()
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False, indent=2)}],
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(err_payload, ensure_ascii=False, indent=2, allow_nan=False),
+                            }
+                        ],
                         "structuredContent": err_payload,
                         "isError": True,
                     },
                 }
             except Exception as exc:
-                err_payload = {"reason_code": "internal_error", "message": str(exc)}
+                if is_notification:
+                    return None
+                err_payload = {"reason_code": "internal_error", "message": f"{type(exc).__name__}: {exc}"}
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False, indent=2)}],
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(err_payload, ensure_ascii=False, indent=2, allow_nan=False),
+                            }
+                        ],
                         "structuredContent": err_payload,
                         "isError": True,
                     },
@@ -441,46 +502,209 @@ class WorkBuddyMcpServer:
         }
 
 
+def _configure_utf8_stream(stream: Any, *, errors: str = "strict") -> None:
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        try:
+            reconfigure(encoding="utf-8", errors=errors, newline="\n")
+        except (OSError, ValueError):
+            pass
+
+
+def _iter_input_lines(stream: Any) -> Iterable[Union[str, bytes]]:
+    readline = getattr(stream, "readline", None)
+    if callable(readline):
+        while True:
+            try:
+                raw = readline()
+            except UnicodeDecodeError:
+                yield b"\xff"
+                continue
+            except OSError:
+                break
+            if not raw:
+                break
+            yield raw
+        return
+    for item in stream:
+        yield item
+
+
+_WORK_TOOLS = frozenset({"workbuddy_ask", "workbuddy_run", "workbuddy_retry"})
+
+
+def _is_hashable_rpc_id(val: Any) -> bool:
+    return isinstance(val, (str, int)) and not isinstance(val, bool)
+
+
+def _is_work_request(msg: Mapping[str, Any]) -> bool:
+    if msg.get("method") != "tools/call":
+        return False
+    params = msg.get("params")
+    return isinstance(params, Mapping) and params.get("name") in _WORK_TOOLS
+
+
 def run_stdio_server(
     service: WorkBuddyService,
     *,
-    stdin: Optional[Iterable[str]] = None,
-    stdout: Optional[TextIO] = None,
+    stdin: Optional[Iterable[Union[str, bytes]]] = None,
+    stdout: Optional[Union[TextIO, BinaryIO]] = None,
 ) -> int:
     server = WorkBuddyMcpServer(service)
-    in_stream = stdin if stdin is not None else sys.stdin
-    out_stream = stdout if stdout is not None else sys.stdout
 
-    for raw_line in in_stream:
-        line = raw_line.strip()
-        if not line:
-            continue
+    if stdin is None:
+        _configure_utf8_stream(sys.stdin, errors="strict")
+        in_stream: Any = getattr(sys.stdin, "buffer", sys.stdin)
+    else:
+        in_stream = stdin
+
+    if stdout is None:
+        _configure_utf8_stream(sys.stdout, errors="strict")
+        out_stream: Any = getattr(sys.stdout, "buffer", sys.stdout)
+        binary_out = out_stream is not None and isinstance(out_stream, (io.BufferedIOBase, io.RawIOBase))
+    else:
+        out_stream = stdout
+        binary_out = isinstance(out_stream, (io.BufferedIOBase, io.RawIOBase))
+
+    write_lock = threading.Lock()
+    closed_pipe = threading.Event()
+    state_lock = threading.Lock()
+    active_ids: set[Union[str, int]] = set()
+    cancelled_ids: set[Union[str, int]] = set()
+
+    def _send(payload: Mapping[str, Any]) -> None:
+        if closed_pipe.is_set() or out_stream is None:
+            return
         try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            resp = {
+            serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
+        except (TypeError, ValueError):
+            fallback = {
                 "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                "id": payload.get("id") if _is_hashable_rpc_id(payload.get("id")) else None,
+                "error": {"code": -32603, "message": "Internal error: failed to serialize response"},
             }
-            out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            out_stream.flush()
-            continue
+            serialized = json.dumps(fallback, ensure_ascii=True) + "\n"
+        encoded = serialized.encode("utf-8", errors="replace") if binary_out else None
+        with write_lock:
+            if closed_pipe.is_set():
+                return
+            try:
+                if binary_out:
+                    out_stream.write(encoded)
+                else:
+                    out_stream.write(serialized)
+                out_stream.flush()
+            except (BrokenPipeError, OSError):
+                closed_pipe.set()
 
-        if not isinstance(msg, dict):
-            resp = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32600, "message": "Invalid Request"},
-            }
-            out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            out_stream.flush()
-            continue
+    # Isolate control-plane calls (ping / health / models / status / result / jobs / cancel)
+    # from long-running work calls (ask / run / retry) to prevent head-of-line blocking.
+    control_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="workbuddy-mcp-ctrl")
+    work_executor = ThreadPoolExecutor(
+        max_workers=max(2, int(getattr(service, "max_concurrency", 3)) + 1),
+        thread_name_prefix="workbuddy-mcp-work",
+    )
 
-        response = server.handle_request(msg)
-        if response is not None:
-            out_stream.write(json.dumps(response, ensure_ascii=False) + "\n")
-            out_stream.flush()
+    def _dispatch_async(msg: Dict[str, Any]) -> None:
+        has_id = "id" in msg
+        req_id = msg.get("id")
+        trackable_id = has_id and _is_hashable_rpc_id(req_id)
+        try:
+            try:
+                response = server.handle_request(msg)
+            except Exception as exc:
+                if not has_id:
+                    return
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": req_id if trackable_id else None,
+                    "error": {"code": -32603, "message": f"Internal error: {type(exc).__name__}"},
+                }
+            if response is None:
+                return
+            if trackable_id:
+                with state_lock:
+                    if req_id in cancelled_ids:
+                        cancelled_ids.discard(req_id)
+                        return
+            _send(response)
+        finally:
+            if trackable_id:
+                with state_lock:
+                    active_ids.discard(req_id)
+                    cancelled_ids.discard(req_id)
+
+    try:
+        for raw_line in _iter_input_lines(in_stream):
+            if closed_pipe.is_set():
+                break
+            if isinstance(raw_line, (bytes, bytearray)):
+                try:
+                    line = bytes(raw_line).decode("utf-8", errors="strict").strip()
+                except UnicodeDecodeError:
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "Parse error: invalid UTF-8 input"},
+                        }
+                    )
+                    continue
+            else:
+                line = str(raw_line).strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                    }
+                )
+                continue
+
+            if not isinstance(msg, dict):
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Invalid Request"},
+                    }
+                )
+                continue
+
+            method = msg.get("method")
+            if method == "notifications/cancelled":
+                params = msg.get("params")
+                if isinstance(params, Mapping) and "requestId" in params:
+                    target_id = params["requestId"]
+                    if _is_hashable_rpc_id(target_id):
+                        with state_lock:
+                            if target_id in active_ids:
+                                cancelled_ids.add(target_id)
+                continue
+
+            # Keep initialize strictly ordered before any concurrent requests.
+            if method == "initialize":
+                resp = server.handle_request(msg)
+                if resp is not None:
+                    _send(resp)
+                continue
+
+            req_id = msg.get("id")
+            if "id" in msg and _is_hashable_rpc_id(req_id):
+                with state_lock:
+                    active_ids.add(req_id)
+
+            pool = work_executor if _is_work_request(msg) else control_executor
+            pool.submit(_dispatch_async, msg)
+    finally:
+        # Drain all in-flight RPC responses before closing on EOF so piped clients never lose replies.
+        control_executor.shutdown(wait=True)
+        work_executor.shutdown(wait=True)
     return 0
 
 

@@ -242,6 +242,8 @@ class WorkBuddyService:
             done_event.set()
             with self._futures_lock:
                 self._futures.pop(job_id, None)
+                self._events.pop(job_id, None)
+                self._cancelled.discard(job_id)
 
     def get_status(self, job_id: str) -> Dict[str, Any]:
         return self.store.get_job(job_id).to_summary()

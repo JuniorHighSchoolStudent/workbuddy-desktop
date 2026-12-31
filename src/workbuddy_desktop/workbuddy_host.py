@@ -21,6 +21,11 @@ DEFAULT_CDP_HOST = "127.0.0.1"
 DEFAULT_CDP_PORT = 9233
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[.-](.+))?$")
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _format_host_for_url(host: str) -> str:
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
 @dataclass(frozen=True)
@@ -126,10 +131,10 @@ def validate_loopback_host(host: str) -> str:
 
 def probe_cdp_version(host: str = DEFAULT_CDP_HOST, port: int = DEFAULT_CDP_PORT, *, timeout_sec: float = 1.5) -> Optional[Dict[str, Any]]:
     safe_host = validate_loopback_host(host)
-    url = f"http://{safe_host}:{int(port)}/json/version"
+    url = f"http://{_format_host_for_url(safe_host)}:{int(port)}/json/version"
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
             if resp.status != 200:
                 return None
             return json.loads(resp.read().decode("utf-8"))
@@ -139,9 +144,10 @@ def probe_cdp_version(host: str = DEFAULT_CDP_HOST, port: int = DEFAULT_CDP_PORT
 
 def list_cdp_targets(host: str = DEFAULT_CDP_HOST, port: int = DEFAULT_CDP_PORT, *, timeout_sec: float = 2.0) -> List[Dict[str, Any]]:
     safe_host = validate_loopback_host(host)
-    url = f"http://{safe_host}:{int(port)}/json/list"
+    url = f"http://{_format_host_for_url(safe_host)}:{int(port)}/json/list"
     try:
-        with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
+        req = urllib.request.Request(url, method="GET")
+        with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
             if resp.status != 200:
                 return []
             data = json.loads(resp.read().decode("utf-8"))
@@ -184,6 +190,8 @@ def list_running_workbuddy_pids() -> List[int]:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             creationflags=CREATE_NO_WINDOW,
             timeout=8,
             check=False,
@@ -255,6 +263,8 @@ def _launch_windows_detached_with_cdp(app_exe: Path, port: int, env: Dict[str, s
             ["powershell.exe", "-NoProfile", "-Command", ps_script],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             creationflags=CREATE_NO_WINDOW,
             timeout=10,
             check=False,

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from .data_dir import ensure_data_dir
-from .errors import WorkBuddyError
+from .errors import InputInvalidError, WorkBuddyError
 from .sdk_driver import WorkBuddySdkDriver
 from .service import DEFAULT_EXEC_TIMEOUT_SEC, DEFAULT_MAX_CONCURRENCY, WorkBuddyService
 from .workbuddy_host import DEFAULT_CDP_HOST, DEFAULT_CDP_PORT, ensure_workbuddy_cdp_ready
@@ -51,9 +51,30 @@ def build_service_from_args(args: argparse.Namespace) -> WorkBuddyService:
     )
 
 
+def _configure_stdio_utf8() -> None:
+    for stream, err_mode in (
+        (sys.stdin, "replace"),
+        (sys.stdout, "replace"),
+        (sys.stderr, "replace"),
+    ):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors=err_mode, newline="\n")
+            except (OSError, ValueError):
+                pass
+
+
 def _read_prompt(positional: Optional[str], use_stdin: bool) -> str:
     if use_stdin:
-        text = sys.stdin.read()
+        buf = getattr(sys.stdin, "buffer", None)
+        try:
+            if buf is not None:
+                text = buf.read().decode("utf-8", errors="strict")
+            else:
+                text = sys.stdin.read()
+        except UnicodeDecodeError as exc:
+            raise InputInvalidError(f"Failed to decode UTF-8 prompt from stdin: {exc}") from exc
         if positional:
             return f"{positional}\n\n{text}".strip()
         return text.strip()
@@ -61,7 +82,7 @@ def _read_prompt(positional: Optional[str], use_stdin: bool) -> str:
 
 
 def _print_json(payload: object) -> None:
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -90,6 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", action="store_true", dest="as_json", default=True)
 
     p_cdp = sub.add_parser("ensure-cdp", help="Launch or restart WorkBuddy minimized with WORKBUDDY_REMOTE_DEBUGGING_PORT")
+    p_cdp.add_argument("--port", "--cdp-port", type=int, dest="ensure_cdp_port", default=None, help="Loopback CDP port override")
     p_cdp.add_argument("--restart", action="store_true", help="Restart running WorkBuddy Desktop to enable loopback CDP")
     p_cdp.add_argument("--wait-ready-sec", type=float, default=25.0)
 
@@ -157,6 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -176,6 +199,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             service.shutdown(wait=False)
 
     if args.command == "ensure-cdp":
+        if getattr(args, "ensure_cdp_port", None) is not None:
+            args.cdp_port = args.ensure_cdp_port
         try:
             out = ensure_workbuddy_cdp_ready(
                 host=args.cdp_host,
